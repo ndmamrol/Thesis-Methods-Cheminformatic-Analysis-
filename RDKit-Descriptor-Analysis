@@ -1,0 +1,1086 @@
+"""
+RDKit Descriptor Analysis for Disperse Dye Biodegradation
+
+This workflow:
+1. Loads disperse dye metadata and biodegradation data
+2. Parses SMILES into RDKit molecules
+3. Computes molecular descriptors
+4. Computes univariate descriptor correlations
+5. Fits optional multivariate linear regression
+6. Generates summary plots and heatmaps
+7. Exports analysis tables
+
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from rdkit import Chem
+from rdkit.Chem import (
+    AllChem,
+    Crippen,
+    Descriptors,
+    rdMolDescriptors,
+    rdPartialCharges,
+)
+
+from scipy.stats import pearsonr, spearmanr
+
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import r2_score
+
+
+# ============================================================
+# USER SETTINGS
+# ============================================================
+
+INPUT_CSV = Path(
+)
+
+OUTPUT_DIR = Path(
+)
+
+OUTPUT_DIR.mkdir(exist_ok=True)
+
+# ------------------------------------------------------------
+# Analysis settings
+# ------------------------------------------------------------
+
+USE_FULL_RDKIT_DESCRIPTOR_SET = False
+MIN_POINTS_FOR_CORRELATION = 3
+
+# Choose response variable
+TARGET_COL = "biodeg_rate"
+# TARGET_COL = "biodeg_delta_vs_control"
+# TARGET_COL = "biodeg_percent_change_vs_control"
+
+
+# ============================================================
+# PLOTTING SETTINGS
+# ============================================================
+
+plt.rcParams["font.family"] = "Arial"
+plt.rcParams["font.size"] = 10
+plt.rcParams["pdf.fonttype"] = 42
+plt.rcParams["ps.fonttype"] = 42
+
+
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
+
+def safe_filename(name: str) -> str:
+    """
+    Convert a string into a safe filename.
+    """
+    return "".join(
+        c if c.isalnum() or c in ("_", "-", ".")
+        else "_"
+        for c in str(name)
+    )
+
+
+def mol_from_smiles(smiles: str):
+    """
+    Safely convert SMILES into RDKit molecule.
+    """
+    if pd.isna(smiles):
+        return None
+
+    smiles = str(smiles).strip()
+
+    if smiles == "":
+        return None
+
+    try:
+        return Chem.MolFromSmiles(smiles)
+
+    except Exception:
+        return None
+
+
+def safe_variance(values, ddof=1):
+    """
+    Variance helper with NaN handling.
+    """
+    values = pd.Series(values).dropna()
+
+    if len(values) <= ddof:
+        return np.nan
+
+    return np.var(values, ddof=ddof)
+
+
+# ============================================================
+# DIPOLE MOMENT ESTIMATION
+# ============================================================
+
+def calc_approx_dipole_moment(
+    mol,
+    max_iters=500,
+):
+    """
+    Estimate dipole moment magnitude using:
+    - ETKDG conformer generation
+    - MMFF/UFF optimization
+    - Gasteiger charges
+
+    Returns approximate dipole moment in Debye.
+    """
+
+    if mol is None:
+        return np.nan
+
+    try:
+        mol_h = Chem.AddHs(mol)
+
+        params = AllChem.ETKDGv3()
+        params.randomSeed = 42
+
+        embed_status = AllChem.EmbedMolecule(
+            mol_h,
+            params,
+        )
+
+        if embed_status != 0:
+            return np.nan
+
+        # Geometry optimization
+        if AllChem.MMFFHasAllMoleculeParams(mol_h):
+
+            mmff_props = AllChem.MMFFGetMoleculeProperties(mol_h)
+
+            if mmff_props is not None:
+
+                AllChem.MMFFOptimizeMolecule(
+                    mol_h,
+                    mmffVariant="MMFF94",
+                    maxIters=max_iters,
+                )
+
+            else:
+
+                AllChem.UFFOptimizeMolecule(
+                    mol_h,
+                    maxIters=max_iters,
+                )
+
+        else:
+
+            AllChem.UFFOptimizeMolecule(
+                mol_h,
+                maxIters=max_iters,
+            )
+
+        # Compute charges
+        AllChem.ComputeGasteigerCharges(mol_h)
+
+        conf = mol_h.GetConformer()
+
+        dipole_vec = np.array(
+            [0.0, 0.0, 0.0],
+            dtype=float,
+        )
+
+        for atom in mol_h.GetAtoms():
+
+            idx = atom.GetIdx()
+
+            pos = conf.GetAtomPosition(idx)
+
+            try:
+                charge = float(
+                    atom.GetProp("_GasteigerCharge")
+                )
+
+            except Exception:
+                return np.nan
+
+            if np.isnan(charge):
+                return np.nan
+
+            dipole_vec += charge * np.array(
+                [pos.x, pos.y, pos.z],
+                dtype=float,
+            )
+
+        # Convert e·Å to Debye
+        return np.linalg.norm(dipole_vec) * 4.80320427
+
+    except Exception:
+        return np.nan
+
+
+# ============================================================
+# CHARGE DESCRIPTORS
+# ============================================================
+
+def calc_partial_charge_descriptors(mol):
+    """
+    Compute descriptors from Gasteiger charges.
+    """
+
+    if mol is None:
+        return {
+            "MaxPartialCharge": np.nan,
+            "MinPartialCharge": np.nan,
+            "ChargeRange": np.nan,
+            "StdPartialCharge": np.nan,
+        }
+
+    try:
+
+        mol_charge = Chem.Mol(mol)
+
+        rdPartialCharges.ComputeGasteigerCharges(
+            mol_charge
+        )
+
+        charges = []
+
+        for atom in mol_charge.GetAtoms():
+
+            q = atom.GetProp("_GasteigerCharge")
+
+            q = (
+                float(q)
+                if q not in ["nan", "-nan", "inf", "-inf"]
+                else np.nan
+            )
+
+            charges.append(q)
+
+        charges = np.array(
+            charges,
+            dtype=float,
+        )
+
+        charges = charges[~np.isnan(charges)]
+
+        if len(charges) == 0:
+
+            return {
+                "MaxPartialCharge": np.nan,
+                "MinPartialCharge": np.nan,
+                "ChargeRange": np.nan,
+                "StdPartialCharge": np.nan,
+            }
+
+        return {
+            "MaxPartialCharge": float(np.max(charges)),
+            "MinPartialCharge": float(np.min(charges)),
+            "ChargeRange": float(np.max(charges) - np.min(charges)),
+            "StdPartialCharge": (
+                float(np.std(charges, ddof=1))
+                if len(charges) > 1
+                else 0.0
+            ),
+        }
+
+    except Exception:
+
+        return {
+            "MaxPartialCharge": np.nan,
+            "MinPartialCharge": np.nan,
+            "ChargeRange": np.nan,
+            "StdPartialCharge": np.nan,
+        }
+
+
+# ============================================================
+# DESCRIPTOR CALCULATION
+# ============================================================
+
+def calc_selected_descriptors(mol):
+    """
+    Calculate interpretable RDKit descriptors.
+    """
+
+    if mol is None:
+        return {}
+
+    heavy_atoms = Descriptors.HeavyAtomCount(mol)
+
+    hetero_atoms = (
+        rdMolDescriptors.CalcNumHeteroatoms(mol)
+    )
+
+    hetero_fraction = (
+        hetero_atoms / heavy_atoms
+        if heavy_atoms > 0
+        else np.nan
+    )
+
+    charge_desc = calc_partial_charge_descriptors(mol)
+
+    return {
+
+        "MolWt":
+            Descriptors.MolWt(mol),
+
+        "MolLogP":
+            Crippen.MolLogP(mol),
+
+        "TPSA":
+            rdMolDescriptors.CalcTPSA(mol),
+
+        "NumHDonors":
+            rdMolDescriptors.CalcNumHBD(mol),
+
+        "NumHAcceptors":
+            rdMolDescriptors.CalcNumHBA(mol),
+
+        "NumHeteroatoms":
+            hetero_atoms,
+
+        "HeteroatomFraction":
+            hetero_fraction,
+
+        "NumRotatableBonds":
+            rdMolDescriptors.CalcNumRotatableBonds(mol),
+
+        "AromaticRingCount":
+            rdMolDescriptors.CalcNumAromaticRings(mol),
+
+        "FractionCSP3":
+            rdMolDescriptors.CalcFractionCSP3(mol),
+
+        "LabuteASA":
+            rdMolDescriptors.CalcLabuteASA(mol),
+
+        "ApproxDipoleMoment_D":
+            calc_approx_dipole_moment(mol),
+
+        **charge_desc,
+    }
+
+
+def calc_full_descriptors(mol):
+    """
+    Compute full RDKit descriptor set.
+    """
+    if mol is None:
+        return {}
+
+    return Descriptors.CalcMolDescriptors(mol)
+
+
+# ============================================================
+# CORRELATION ANALYSIS
+# ============================================================
+
+def compute_univariate_correlations(
+    df,
+    feature_cols,
+    target_col,
+):
+    """
+    Compute:
+    - Pearson correlation
+    - Spearman correlation
+    - Linear regression R²
+    """
+
+    rows = []
+
+    for feature in feature_cols:
+
+        sub = df[
+            [feature, target_col]
+        ].dropna()
+
+        n = len(sub)
+
+        if n < MIN_POINTS_FOR_CORRELATION:
+
+            rows.append({
+                "descriptor": feature,
+                "n": n,
+                "pearson_r": np.nan,
+                "pearson_p": np.nan,
+                "spearman_rho": np.nan,
+                "spearman_p": np.nan,
+                "slope": np.nan,
+                "intercept": np.nan,
+                "r2": np.nan,
+            })
+
+            continue
+
+        x = sub[[feature]].values
+        y = sub[target_col].values
+
+        # Pearson
+        try:
+
+            pearson_r, pearson_p = pearsonr(
+                sub[feature],
+                sub[target_col],
+            )
+
+        except Exception:
+
+            pearson_r = np.nan
+            pearson_p = np.nan
+
+        # Spearman
+        try:
+
+            spearman_rho, spearman_p = spearmanr(
+                sub[feature],
+                sub[target_col],
+            )
+
+        except Exception:
+
+            spearman_rho = np.nan
+            spearman_p = np.nan
+
+        # Linear regression
+        try:
+
+            model = LinearRegression()
+
+            model.fit(x, y)
+
+            y_pred = model.predict(x)
+
+            r2 = r2_score(y, y_pred)
+
+            slope = model.coef_[0]
+            intercept = model.intercept_
+
+        except Exception:
+
+            slope = np.nan
+            intercept = np.nan
+            r2 = np.nan
+
+        rows.append({
+
+            "descriptor":
+                feature,
+
+            "n":
+                n,
+
+            "pearson_r":
+                pearson_r,
+
+            "pearson_p":
+                pearson_p,
+
+            "spearman_rho":
+                spearman_rho,
+
+            "spearman_p":
+                spearman_p,
+
+            "slope":
+                slope,
+
+            "intercept":
+                intercept,
+
+            "r2":
+                r2,
+        })
+
+    return (
+        pd.DataFrame(rows)
+        .sort_values(
+            "r2",
+            ascending=False,
+            na_position="last",
+        )
+        .reset_index(drop=True)
+    )
+
+
+# ============================================================
+# LOAD DATA
+# ============================================================
+
+print("Loading dataset...")
+
+df = pd.read_csv(INPUT_CSV)
+
+df.columns = [
+    c.strip()
+    for c in df.columns
+]
+
+# ------------------------------------------------------------
+# Response variables
+# ------------------------------------------------------------
+
+numeric_cols = [
+
+    "mean_biodegrate",
+    "biodeg_std",
+    "n_samples",
+    "biodeg_err",
+
+    "mean_biodegrate_control",
+    "biodeg_std_control",
+    "n_samples_control",
+    "biodeg_err_control",
+]
+
+for col in numeric_cols:
+
+    df[col] = pd.to_numeric(
+        df[col],
+        errors="coerce",
+    )
+
+df["biodeg_rate"] = df["mean_biodegrate"]
+
+df["biodeg_rate_control"] = (
+    df["mean_biodegrate_control"]
+)
+
+df["biodeg_delta_vs_control"] = (
+    df["biodeg_rate"]
+    - df["biodeg_rate_control"]
+)
+
+df["biodeg_ratio_vs_control"] = (
+    df["biodeg_rate"]
+    / df["biodeg_rate_control"]
+)
+
+df["biodeg_percent_change_vs_control"] = (
+    100
+    * (
+        df["biodeg_rate"]
+        - df["biodeg_rate_control"]
+    )
+    / df["biodeg_rate_control"]
+)
+
+# ============================================================
+# BUILD MOLECULES
+# ============================================================
+
+print("Parsing SMILES...")
+
+df["mol"] = (
+    df["SMILES"]
+    .astype(str)
+    .replace("nan", np.nan)
+    .apply(mol_from_smiles)
+)
+
+df_valid = (
+    df[df["mol"].notna()]
+    .copy()
+    .reset_index(drop=True)
+)
+
+print(f"Valid molecules: {len(df_valid)}")
+
+# ============================================================
+# DESCRIPTOR CALCULATION
+# ============================================================
+
+print("Calculating descriptors...")
+
+descriptor_dicts = []
+
+for mol in df_valid["mol"]:
+
+    if USE_FULL_RDKIT_DESCRIPTOR_SET:
+
+        desc = calc_full_descriptors(mol)
+
+    else:
+
+        desc = calc_selected_descriptors(mol)
+
+    descriptor_dicts.append(desc)
+
+desc_df = pd.DataFrame(
+    descriptor_dicts
+)
+
+df_full = pd.concat(
+    [
+        df_valid.drop(columns=["mol"]).reset_index(drop=True),
+        desc_df.reset_index(drop=True),
+    ],
+    axis=1,
+)
+
+# ------------------------------------------------------------
+# Encode dye class
+# ------------------------------------------------------------
+
+df_full["Structure"] = (
+    df_full["Structure"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
+)
+
+df_full["is_azo"] = (
+    df_full["Structure"] == "azo"
+).astype(int)
+
+# ============================================================
+# FEATURE SELECTION
+# ============================================================
+
+non_feature_cols = [
+
+    "Full Dye Name",
+    "SMILES",
+    "Structure",
+
+    "mean_biodegrate",
+    "biodeg_std",
+    "n_samples",
+    "biodeg_err",
+
+    "mean_biodegrate_control",
+    "biodeg_std_control",
+    "n_samples_control",
+    "biodeg_err_control",
+
+    "biodeg_rate",
+    "biodeg_rate_control",
+    "biodeg_delta_vs_control",
+    "biodeg_ratio_vs_control",
+    "biodeg_percent_change_vs_control",
+]
+
+feature_cols = [
+
+    c for c in df_full.columns
+    if c not in non_feature_cols
+]
+
+numeric_feature_cols = [
+
+    c for c in feature_cols
+    if pd.api.types.is_numeric_dtype(df_full[c])
+]
+
+usable_feature_cols = []
+
+for col in numeric_feature_cols:
+
+    series = df_full[col].dropna()
+
+    if len(series) < MIN_POINTS_FOR_CORRELATION:
+        continue
+
+    if series.nunique() <= 1:
+        continue
+
+    usable_feature_cols.append(col)
+
+print(f"Usable descriptors: {len(usable_feature_cols)}")
+
+# ============================================================
+# SUMMARY STATS
+# ============================================================
+
+response = df_full[TARGET_COL].dropna()
+
+summary_stats = pd.DataFrame([{
+
+    "target":
+        TARGET_COL,
+
+    "n":
+        len(response),
+
+    "mean_response":
+        response.mean(),
+
+    "variance_response":
+        safe_variance(response),
+
+    "std_response":
+        response.std(ddof=1),
+
+    "min_response":
+        response.min(),
+
+    "max_response":
+        response.max(),
+}])
+
+# ============================================================
+# CORRELATION ANALYSIS
+# ============================================================
+
+print("Running univariate correlations...")
+
+correlation_df = compute_univariate_correlations(
+    df=df_full,
+    feature_cols=usable_feature_cols,
+    target_col=TARGET_COL,
+)
+
+print(
+    correlation_df[
+        [
+            "descriptor",
+            "pearson_r",
+            "spearman_rho",
+            "r2",
+        ]
+    ].head(10)
+)
+
+# ============================================================
+# MULTIVARIATE MODEL
+# ============================================================
+
+model_df = df_full[
+    usable_feature_cols + [TARGET_COL]
+].dropna()
+
+if len(model_df) >= max(5, len(usable_feature_cols) + 1):
+
+    X = model_df[usable_feature_cols].values
+    y = model_df[TARGET_COL].values
+
+    model = LinearRegression()
+
+    model.fit(X, y)
+
+    y_pred = model.predict(X)
+
+    residuals = y - y_pred
+
+    multi_model_results = pd.DataFrame([{
+
+        "target":
+            TARGET_COL,
+
+        "n":
+            len(model_df),
+
+        "n_descriptors":
+            len(usable_feature_cols),
+
+        "overall_r2":
+            r2_score(y, y_pred),
+
+        "target_mean":
+            np.mean(y),
+
+        "target_variance":
+            np.var(y, ddof=1),
+
+        "residual_variance":
+            np.var(residuals, ddof=1),
+    }])
+
+else:
+
+    multi_model_results = pd.DataFrame([{
+
+        "target":
+            TARGET_COL,
+
+        "n":
+            len(model_df),
+
+        "n_descriptors":
+            len(usable_feature_cols),
+
+        "overall_r2":
+            np.nan,
+    }])
+
+# ============================================================
+# SAVE OUTPUTS
+# ============================================================
+
+included_cols = [
+
+    "Full Dye Name",
+    "SMILES",
+    "Structure",
+
+    "biodeg_rate",
+    "biodeg_rate_control",
+
+    "biodeg_delta_vs_control",
+    "biodeg_ratio_vs_control",
+    "biodeg_percent_change_vs_control",
+
+] + usable_feature_cols
+
+df_full[included_cols].to_csv(
+    OUTPUT_DIR / "additives_with_descriptors.csv",
+    index=False,
+)
+
+summary_stats.to_csv(
+    OUTPUT_DIR / "response_summary_stats.csv",
+    index=False,
+)
+
+correlation_df.to_csv(
+    OUTPUT_DIR / f"descriptor_correlations_vs_{TARGET_COL}.csv",
+    index=False,
+)
+
+multi_model_results.to_csv(
+    OUTPUT_DIR / f"multivariate_linear_model_summary_{TARGET_COL}.csv",
+    index=False,
+)
+
+print("Analysis tables saved.")
+
+# ============================================================
+# SCATTERPLOTS
+# ============================================================
+
+TOP_N = 5
+
+top_descriptors = (
+    correlation_df["descriptor"]
+    .dropna()
+    .head(TOP_N)
+    .tolist()
+)
+
+if len(top_descriptors) > 0:
+
+    ncols = 2
+
+    nrows = int(
+        np.ceil(len(top_descriptors) / ncols)
+    )
+
+    fig, axes = plt.subplots(
+        nrows,
+        ncols,
+        figsize=(8, 3.5 * nrows),
+    )
+
+    axes = np.array(axes).reshape(-1)
+
+    for i, descriptor in enumerate(top_descriptors):
+
+        ax = axes[i]
+
+        sub = df_full[
+            [descriptor, TARGET_COL]
+        ].dropna()
+
+        x = sub[descriptor].values
+        y = sub[TARGET_COL].values
+
+        ax.scatter(
+            x,
+            y,
+            s=70,
+            edgecolor="black",
+        )
+
+        # Linear fit
+        if len(sub) >= 2 and np.unique(x).size > 1:
+
+            model = LinearRegression()
+
+            model.fit(
+                x.reshape(-1, 1),
+                y,
+            )
+
+            xfit = np.linspace(
+                np.min(x),
+                np.max(x),
+                200,
+            )
+
+            yfit = model.predict(
+                xfit.reshape(-1, 1)
+            )
+
+            ax.plot(
+                xfit,
+                yfit,
+                linewidth=1.5,
+            )
+
+        stats_row = correlation_df.loc[
+            correlation_df["descriptor"] == descriptor
+        ]
+
+        if len(stats_row) > 0:
+
+            pearson_r = (
+                stats_row["pearson_r"]
+                .values[0]
+            )
+
+            r2 = (
+                stats_row["r2"]
+                .values[0]
+            )
+
+            title = (
+                f"{descriptor}\n"
+                f"r = {pearson_r:.2f}, "
+                f"R² = {r2:.2f}"
+            )
+
+        else:
+
+            title = descriptor
+
+        ax.set_title(title)
+
+        ax.set_xlabel(descriptor)
+        ax.set_ylabel(TARGET_COL)
+
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    # Hide empty panels
+    for j in range(
+        len(top_descriptors),
+        len(axes),
+    ):
+        axes[j].axis("off")
+
+    plt.tight_layout()
+
+    scatter_png = (
+        OUTPUT_DIR
+        / f"top_{TOP_N}_scatterplots_{safe_filename(TARGET_COL)}.png"
+    )
+
+    scatter_pdf = (
+        OUTPUT_DIR
+        / f"top_{TOP_N}_scatterplots_{safe_filename(TARGET_COL)}.pdf"
+    )
+
+    plt.savefig(
+        scatter_png,
+        dpi=300,
+        bbox_inches="tight",
+    )
+
+    plt.savefig(
+        scatter_pdf,
+        bbox_inches="tight",
+    )
+
+    plt.show()
+
+# ============================================================
+# DESCRIPTOR HEATMAP
+# ============================================================
+
+TOP_HEATMAP_N = 10
+
+heatmap_descriptors = (
+    correlation_df["descriptor"]
+    .dropna()
+    .head(TOP_HEATMAP_N)
+    .tolist()
+)
+
+if len(heatmap_descriptors) >= 2:
+
+    corr_mat = df_full[
+        heatmap_descriptors
+    ].corr(method="pearson")
+
+    fig, ax = plt.subplots(
+        figsize=(
+            0.75 * len(heatmap_descriptors) + 2,
+            0.75 * len(heatmap_descriptors) + 2,
+        )
+    )
+
+    im = ax.imshow(
+        corr_mat.values,
+        aspect="auto",
+        vmin=-1,
+        vmax=1,
+    )
+
+    ax.set_xticks(
+        np.arange(len(heatmap_descriptors))
+    )
+
+    ax.set_yticks(
+        np.arange(len(heatmap_descriptors))
+    )
+
+    ax.set_xticklabels(
+        heatmap_descriptors,
+        rotation=45,
+        ha="right",
+    )
+
+    ax.set_yticklabels(
+        heatmap_descriptors
+    )
+
+    # Annotate cells
+    for i in range(corr_mat.shape[0]):
+
+        for j in range(corr_mat.shape[1]):
+
+            ax.text(
+                j,
+                i,
+                f"{corr_mat.iloc[i, j]:.2f}",
+                ha="center",
+                va="center",
+                fontsize=8,
+            )
+
+    cbar = plt.colorbar(
+        im,
+        ax=ax,
+    )
+
+    cbar.set_label(
+        "Pearson correlation"
+    )
+
+    ax.set_title(
+        "Top descriptor correlation heatmap"
+    )
+
+    plt.tight_layout()
+
+    heatmap_png = (
+        OUTPUT_DIR
+        / f"descriptor_heatmap_top_{TOP_HEATMAP_N}.png"
+    )
+
+    heatmap_pdf = (
+        OUTPUT_DIR
+        / f"descriptor_heatmap_top_{TOP_HEATMAP_N}.pdf"
+    )
+
+    plt.savefig(
+        heatmap_png,
+        dpi=300,
+        bbox_inches="tight",
+    )
+
+    plt.savefig(
+        heatmap_pdf,
+        bbox_inches="tight",
+    )
+
+    plt.show()
+
+print("Done.")
